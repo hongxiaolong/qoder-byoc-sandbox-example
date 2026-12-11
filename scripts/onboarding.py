@@ -3,6 +3,7 @@
 """交互向导的配置、云端预检和恢复判断；不代替 案例 CLI 执行业务流程。"""
 
 import argparse
+from getpass import getpass
 import json
 import os
 from pathlib import Path
@@ -20,9 +21,12 @@ import webbrowser
 
 from dotenv import dotenv_values, set_key
 
+from qoder_byoc_sandbox_example.sandbox.registry import registry_rpc, uses_public_registry
+
 
 ROOT = Path(os.environ.get("QODER_SANDBOX_HOME", Path(__file__).resolve().parents[1])).resolve()
 NETWORK_KEYS = ("vpc_id", "vswitch_id", "security_group_id")
+PERSONAL_ACR_CREDENTIALS = "个人版实例 → 仓库管理 → 访问凭证"
 SANDBOX_TEAM_LABEL = "阿里云 Agent Sandbox 极速版 Team"
 TEAM_API_KEY_LABEL = "该 Team 下的 API Key"
 PHASES = ("collect", "revise", "append")
@@ -58,6 +62,24 @@ CONFIG_HELP = {
     "repository": {
         "example": "<实例名>-registry.cn-hangzhou.cr.aliyuncs.com/sandboxhub/qoder-byoc-sandbox-example",
         "source": "ACR 企业版实例的 Registry 域名 + 命名空间 + 私有仓库；不带 https:// 或 tag。",
+        "url": "https://cr.console.aliyun.com/",
+    },
+    "personal_repository": {
+        "example": "<你的公网域名>/sandboxhub/qoder-byoc-sandbox-example",
+        "source": "「仓库管理 → 命名空间」创建命名空间，如 sandboxhub。\n"
+                  "「镜像仓库 → 创建镜像仓库」选该命名空间、私有、本地仓库。仓库名可填 qoder-byoc-sandbox-example。\n"
+                  "从仓库详情复制公网地址，省略 https:// 和镜像 tag。",
+        "url": "https://cr.console.aliyun.com/",
+    },
+    "personal_registry_username": {
+        "example": "<docker login 命令中 --username 后面的值>",
+        "source": PERSONAL_ACR_CREDENTIALS + "。复制页面显示的 Registry 登录名。",
+        "url": "https://cr.console.aliyun.com/",
+    },
+    "personal_registry_password": {
+        "example": "<在 ACR 访问凭证页面设置的固定密码>",
+        "source": PERSONAL_ACR_CREDENTIALS + "。已知固定密码可直接使用；首次使用或忘记密码，"
+                  "点「设置固定密码」后填写新密码。",
         "url": "https://cr.console.aliyun.com/",
     },
     "instance_id": {
@@ -102,7 +124,7 @@ CONFIG_HELP = {
     },
     "ACR_USERNAME": {
         "example": "<ACR 访问凭证中给出的登录用户名>",
-        "source": "ACR 企业版实例 → 访问凭证，复制镜像仓库登录用户名。",
+        "source": "ACR 实例 → 访问凭证，复制镜像仓库登录用户名。",
         "url": "https://cr.console.aliyun.com/",
     },
     "ACR_PASSWORD": {
@@ -113,15 +135,15 @@ CONFIG_HELP = {
 }
 
 
-def show_field_help(field, detailed=True):
+def show_field_help(field, detailed=True, *, url=None):
     help = CONFIG_HELP.get(field)
     if not help:
         print("填写当前字段的实际值；已有值可回车保留。")
         return
     print("  示例：" + help["example"])
     if detailed:
-        print("  获取：" + help["source"])
-        print("  地址：" + help["url"])
+        print("  获取：" + help["source"].replace("\n", "\n  "))
+        print("  地址：" + (url or help["url"]))
 
 
 def open_config_url(url):
@@ -177,8 +199,10 @@ def validate_config(connection, cloud, registry):
     required = [
         (connection, ("QODER_ACCESS_TOKEN", "E2B_API_KEY", "E2B_API_URL", "E2B_DOMAIN")),
         (cloud, ("ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET")),
-        (registry, ("repository", "instance_id", "team_id", "region")),
+        (registry, ("repository", "team_id", "region")),
     ]
+    if registry.get("edition") != "personal":
+        required.append((registry, ("instance_id",)))
     missing = [key for values, keys in required for key in keys if not usable(values.get(key))]
     if missing:
         raise ValueError("尚未填写完整或仍有占位符：" + "、".join(missing))
@@ -193,16 +217,39 @@ def validate_config(connection, cloud, registry):
         raise ValueError("E2B_DOMAIN 只填写域名，不带协议、端口或路径")
     if domain.endswith(".sandbox.aliyuncs.com") and domain != region + ".sandbox.aliyuncs.com":
         raise ValueError("Sandbox Endpoint/Domain 与 registry.toml 的 region 不一致")
-    repository = registry["repository"]
-    parts = repository.split("/")
-    if len(parts) != 3 or not re.fullmatch(r"[A-Za-z0-9.-]+", parts[0]) or "." not in parts[0] or not all(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", part) for part in parts[1:]):
-        raise ValueError("repository 应为 Registry域名/命名空间/仓库名，不带 https:// 或镜像 tag")
+    if registry.get("edition") == "personal":
+        validate_personal_repository(registry["repository"], region)
+        return
+    validate_repository(registry["repository"])
+    if uses_public_registry(registry):
+        return
     provided = [usable(registry.get(key)) for key in NETWORK_KEYS]
     if any(provided) and not all(provided):
         raise ValueError("VPC、vSwitch 和安全组三项必须一起填写，或三项都留空")
     for key in NETWORK_KEYS:
         if registry.get(key) and not usable(registry[key]):
             raise ValueError(key + " 仍为占位符")
+
+
+def validate_repository(repository):
+    parts = repository.split("/")
+    if len(parts) != 3 or not re.fullmatch(r"[A-Za-z0-9.-]+", parts[0]) or "." not in parts[0] or not all(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", part) for part in parts[1:]):
+        raise ValueError("repository 应为 Registry域名/命名空间/仓库名，不带 https:// 或镜像 tag")
+
+
+def validate_personal_repository(repository, region):
+    if "/" not in repository.rstrip("/"):
+        raise ValueError("地址还缺命名空间和仓库名。请从仓库详情复制完整公网地址，或输入 open 打开控制台。")
+    validate_repository(repository)
+    host = repository.split("/")[0]
+    match = re.fullmatch(
+        r"(crpi-[a-z0-9-]+)\.([a-z0-9-]+)\.personal\.cr\.aliyuncs\.com"
+        r"|(?:registry|registry-intl)\.([a-z0-9-]+)\.aliyuncs\.com",
+        host,
+    )
+    if not match or (match[1] and match[1].endswith("-vpc")) or (match[2] or match[3]) != region:
+        raise ValueError(f"请填写 {region} 地域 ACR 个人版控制台显示的公网仓库地址。")
+    return host
 
 
 def write_env_values(path, values):
@@ -269,7 +316,7 @@ def phase_state(root, phase):
     return "submitted" if state.get(phase + "_message_id") else "new"
 
 
-def prompt_value(label, current="", secret=False, optional=False, field=None, *, show_hint=True):
+def prompt_value(label, current="", secret=False, optional=False, field=None, *, show_hint=True, hidden=False, url=None):
     current = current if usable(current) else ""
     if secret:
         suffix = " [已配置，回车保留]" if current else ""
@@ -277,18 +324,20 @@ def prompt_value(label, current="", secret=False, optional=False, field=None, *,
         suffix = " [" + current + "]" if current else ""
     if optional:
         suffix += " [可留空；输入 - 清除]"
+    if field:
+        url = url or CONFIG_HELP[field]["url"]
     if field and show_hint:
         show_field_help(field, detailed=False)
-        print("  配置地址：" + CONFIG_HELP[field]["url"])
+        print("  配置地址：" + url)
         print("  输入 ? 查看获取方式，输入 open 打开对应页面；示例仅供参考。")
+    reader = getpass if hidden else input
     while True:
-        # Sensitive saved defaults stay private; new local input is visible.
-        value = input(label + suffix + "：").strip()
+        value = reader(label + suffix + "：").strip()
         if field and value.casefold() in {"?", "help", "帮助"}:
-            show_field_help(field)
+            show_field_help(field, url=url)
             continue
         if field and value.casefold() in {"open", "打开"}:
-            open_config_url(CONFIG_HELP[field]["url"])
+            open_config_url(url)
             continue
         if optional and value == "-":
             return ""
@@ -417,28 +466,7 @@ def check_acr_response(action, response):
 
 
 def registry_rpc_request(client, action, query):
-    from alibabacloud_tea_openapi.models import Params, OpenApiRequest
-    from alibabacloud_tea_openapi.utils import Utils
-    from alibabacloud_tea_util.models import RuntimeOptions
-
-    # The generic client expects map[string]string here, just like the
-    # generated product SDK's Utils.query(...) request conversion. Passing
-    # integer pagination values directly fails during request signing.
-    response = client.call_api(
-        Params(
-            action=action,
-            version="2018-12-01",
-            protocol="HTTPS",
-            pathname="/",
-            method="POST",
-            auth_type="AK",
-            style="RPC",
-            req_body_type="formData",
-            body_type="json",
-        ),
-        OpenApiRequest(query=Utils.query(query)),
-        RuntimeOptions(read_timeout=20000, connect_timeout=10000),
-    )["body"]
+    response = registry_rpc(client, action, query)
     check_acr_response(action, response)
     return response
 
@@ -448,6 +476,15 @@ def prepare_registry(root, client=None, *, allow_create=True):
 
     connection, cloud, registry = load_local(root)
     validate_config(connection, cloud, registry)
+    journal = read_json(Path(root) / "var/state/bootstrap.json", {})
+    if journal.get("analysis_pull_acl"):
+        from bootstrap import Bootstrap, Cloud, locked
+
+        with locked(Path(root)):
+            Bootstrap(root, Cloud(cloud, registry["region"])).recover_analysis_pull_acl()
+    if registry.get("edition") == "personal":
+        print("ACR 个人版使用公网仓库地址；镜像推送及沙箱模板构建会验证仓库访问。")
+        return
     _, namespace, name = registry["repository"].split("/")
     if client is None:
         client = Client(cloud_config(root, "cr." + registry["region"] + ".aliyuncs.com"))
@@ -455,7 +492,7 @@ def prepare_registry(root, client=None, *, allow_create=True):
     def call(action, query):
         return registry_rpc_request(client, action, {"InstanceId": registry["instance_id"], **query})
 
-    if registry.get("vpc_id"):
+    if not uses_public_registry(registry) and registry.get("vpc_id"):
         endpoint = call("GetInstanceVpcEndpoint", {"ModuleName": "Registry"})
         matches = [vpc for vpc in endpoint.get("LinkedVpcs", []) if vpc.get("VpcId") == registry["vpc_id"] and vpc.get("Status") == "RUNNING"]
         if not endpoint.get("Enable") or not matches:
@@ -601,6 +638,8 @@ def template_profile_matches(runtime, profile, saved_profile, expected_image, *,
             sandbox.generation == profile["generation"],
         ])
         registry = registry or {}
+        if uses_public_registry(registry):
+            return all(matches)
         if registry.get("instance_id"):
             matches.append(sandbox.acr_instance_id == registry["instance_id"])
         if registry.get("vpc_id"):
@@ -638,7 +677,10 @@ def template_check(root, kind):
     runtime = remote.runtime_config
     expected_image = profile.get("image")
     if kind == "analysis":
-        expected_image = registry["repository"].replace("-registry.", "-registry-vpc.") + ":analysis-" + source_digest(root)
+        repository = registry["repository"]
+        if not uses_public_registry(registry):
+            repository = repository.replace("-registry.", "-registry-vpc.")
+        expected_image = repository + ":analysis-" + source_digest(root)
     if not template_profile_matches(runtime, profile, saved.get(kind + "_profile"), expected_image, kind=kind, registry=registry):
         raise NotReusable(kind + " 模板与当前源码、镜像或规格配置不一致，需要重新构建")
     if kind == "analysis":
@@ -793,11 +835,38 @@ def summary(root):
 
 
 def docker_login(root):
-    from bootstrap import Cloud, ensure_registry_login
+    from bootstrap import Cloud, docker_login_is_valid, docker_password_login, ensure_registry_login
 
     _, credentials, registry = load_local(root)
+    if registry.get("edition") == "personal":
+        host = validate_personal_repository(registry["repository"], registry["region"])
+        values = dotenv_values(Path(root) / "config/.env.registry", interpolate=False)
+        if values.get("ACR_PERSONAL_HOST") != host:
+            raise ValueError("ACR 个人版凭据与仓库域名不匹配，请重新配置个人版仓库。")
+        if not docker_login_is_valid(host):
+            docker_password_login(host, values.get("ACR_PERSONAL_USERNAME"), values.get("ACR_PERSONAL_PASSWORD"))
+        return
     ensure_registry_login(Cloud(credentials, registry["region"]), registry["instance_id"],
                           registry["repository"], interactive=True)
+
+
+def build_analysis(root, cli):
+    from terminal_progress import run_command
+
+    _, credentials, registry = load_local(root)
+    command = [cli, "templates", "analysis", "--use-docker-login"]
+    log = Path(root) / "var/logs/template-analysis.log"
+    if registry.get("edition") != "economy":
+        return run_command(command, log, "准备 analysis 工具模板", mode="operation")
+    if not sys.stdin.isatty():
+        raise ValueError("请在交互式终端运行，以便核对 ACR 公网访问规则。")
+
+    from bootstrap import Bootstrap, Cloud, locked
+
+    with locked(Path(root)):
+        account = Bootstrap(root, Cloud(credentials, registry["region"]))
+        with account.analysis_pull_access(registry):
+            return run_command(command, log, "准备 analysis 工具模板", mode="operation")
 
 
 def round_intro(root, phase, status="new"):
@@ -851,6 +920,7 @@ def main(argv=None):
     for name in ["configure", "bootstrap", "check-config", "template-team-check", "run-status", "preview-status", "show-links", "summary", "finish-summary", "docker-login", "display-events"]:
         commands.add_parser(name)
     commands.add_parser("prepare-registry").add_argument("--verify-only", action="store_true")
+    commands.add_parser("build-analysis").add_argument("cli")
     for name, choices in [("template-check", ["browser", "analysis"]), ("template-summary", ["browser", "analysis"]), ("phase-state", PHASES), ("round-intro", PHASES)]:
         command = commands.add_parser(name)
         command.add_argument("kind", choices=choices)
@@ -862,6 +932,8 @@ def main(argv=None):
         run(ROOT)
     elif args.action == "prepare-registry":
         prepare_registry(ROOT, allow_create=not args.verify_only)
+    elif args.action == "build-analysis":
+        raise SystemExit(build_analysis(ROOT, args.cli))
     elif args.action == "template-check":
         template_check(ROOT, args.kind)
     elif args.action == "template-summary":

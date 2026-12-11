@@ -59,6 +59,7 @@ case "$1" in
       phase-state)
         if [[ -f "var/FIXTURE_PHASE_$3" ]]; then cat "var/FIXTURE_PHASE_$3";
         else printf 'verified\\n'; fi ;;
+      build-analysis) exec "$3" templates analysis --use-docker-login ;;
       template-check)
         fixture="var/FIXTURE_TEMPLATE_$3"
         if [[ -f "$fixture" ]]; then

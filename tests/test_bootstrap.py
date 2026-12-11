@@ -70,7 +70,7 @@ class Account:
         if action == "GetInstanceEndpoint": return {"Status": "RUNNING", "Enable": True, "AclEnable": False, "Domains": [{"Domain": "test-registry.cn-hangzhou.cr.aliyuncs.com"}]}
         self.writes.append(action)
         if action == "CreateInstance":
-            self.instances.append({"InstanceId": "cri-test", "InstanceName": params["Parameter.2.Value"], "InstanceStatus": "RUNNING", "InstanceSpecification": "Enterprise_Basic"})
+            self.instances.append({"InstanceId": "cri-test", "InstanceName": params["Parameter.2.Value"], "InstanceStatus": "RUNNING", "InstanceSpecification": "Enterprise_" + params["Parameter.1.Value"]})
             return {"Data": {"InstanceId": "cri-test", "OrderId": "order-test"}}
         if action == "CreateVpc":
             self.vpcs.append({"VpcId": "vpc-test", "CidrBlock": params["CidrBlock"]})
@@ -164,7 +164,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn("默认 OSS", output.getvalue())
         quote = next(call for call in rpc.call_args_list if call.args[1] == "GetSubscriptionPrice")
         self.assertEqual(quote.kwargs["SubscriptionType"], "Subscription")
-        self.assertEqual(quote.kwargs["ModuleList.1.Config"], "Region:cn-hangzhou,InstanceType:Basic")
+        self.assertEqual(quote.kwargs["ModuleList.1.Config"], "Region:cn-hangzhou,InstanceType:Economy")
         self.assertNotEqual(team["teamID"], "shared-team")
         self.assertNotEqual(acr["InstanceId"], "shared-acr")
         self.assertTrue(instance.state["resources"]["vpc"]["owned"])
@@ -772,6 +772,109 @@ class BootstrapTests(unittest.TestCase):
         api.assert_called_once()
         temporary.assert_not_called()
 
+    def test_analysis_pull_restores_original_rules_and_keeps_concurrent_rule_on_build_failure(self):
+        cloud = Account()
+        bootstrap = b.Bootstrap(self.root, cloud)
+        bootstrap.record("acr", {"InstanceId": "cri-test"}, True)
+        bootstrap.record("repository", {"InstanceId": "cri-test", "RepoId": "repo-test"}, True)
+        cloud.repos = [{"RepoId": "repo-test", "RepoNamespaceName": "demo",
+                        "RepoName": "analysis", "RepoType": "PRIVATE"}]
+        default = {"Entry": "127.0.0.1/32", "Comment": "default"}
+        existing = {"Entry": "192.0.2.13/32", "Comment": "existing"}
+        concurrent = {"Entry": "192.0.2.14/32", "Comment": "added during build"}
+        entries = [default, existing]
+        writes = []
+        fallback = cloud.rpc
+        registry = {"instance_id": "cri-test",
+                    "repository": "test-registry.cn-hangzhou.cr.aliyuncs.com/demo/analysis"}
+
+        def rpc(service, action, **params):
+            if action == "GetInstanceEndpoint":
+                return {"Enable": True, "Status": "RUNNING", "AclEnable": bool(entries),
+                        "Domains": ["test-registry.cn-hangzhou.cr.aliyuncs.com"], "AclEntries": entries.copy()}
+            if action == "DeleteInstanceEndpointAclPolicy":
+                writes.append(action)
+                self.assertEqual(json.loads(params["Entries"]), [
+                    {"Entry": default["Entry"]}, {"Entry": existing["Entry"]},
+                ])
+                entries.clear()
+                return {}
+            if action == "CreateInstanceEndpointAclPolicy":
+                restored = json.loads(params["Entries"])
+                writes.append((action, restored))
+                entries.extend(restored)
+                return {}
+            return fallback(service, action, **params)
+
+        with patch.object(cloud, "rpc", side_effect=rpc), patch("builtins.input", return_value="yes"):
+            with self.assertRaisesRegex(RuntimeError, "build failed"):
+                with bootstrap.analysis_pull_access(registry):
+                    self.assertEqual(entries, [])
+                    self.assertEqual(b.ui.read_json(bootstrap.path)["analysis_pull_acl"]["entries"], [default, existing])
+                    entries.append(concurrent)
+                    raise RuntimeError("build failed")
+        self.assertEqual(entries, [concurrent, existing, default])
+        self.assertNotIn("analysis_pull_acl", b.ui.read_json(bootstrap.path))
+        self.assertEqual(writes, ["DeleteInstanceEndpointAclPolicy",
+                                  ("CreateInstanceEndpointAclPolicy", [existing]),
+                                  ("CreateInstanceEndpointAclPolicy", [default])])
+
+    def test_analysis_pull_reports_delete_error_even_if_cloud_readback_also_fails(self):
+        cloud = Account()
+        bootstrap = b.Bootstrap(self.root, cloud)
+        entries = [{"Entry": "192.0.2.13/32", "Comment": "existing"}]
+        endpoint = {"Enable": True, "Status": "RUNNING", "AclEnable": True,
+                    "Domains": ["test-registry.cn-hangzhou.cr.aliyuncs.com"], "AclEntries": entries}
+        with (patch.object(b, "registry_public_endpoint", side_effect=[endpoint, b.CloudError("readback failed")]),
+              patch.object(cloud, "rpc", side_effect=b.CloudError("delete timed out")),
+              contextlib.redirect_stderr(io.StringIO()) as stderr):
+            with self.assertRaisesRegex(b.CloudError, "delete timed out"):
+                with bootstrap.suspend_analysis_pull_allowlist("cri-test", entries):
+                    self.fail("build must wait for ACL removal")
+        self.assertIn("readback failed", stderr.getvalue())
+        self.assertIn("analysis_pull_acl", b.ui.read_json(bootstrap.path))
+
+    def test_analysis_pull_recovers_saved_rules_after_interruption(self):
+        cloud = Account()
+        bootstrap = b.Bootstrap(self.root, cloud)
+        saved = {"Entry": "192.0.2.13/32", "Comment": "existing"}
+        bootstrap.state["analysis_pull_acl"] = {
+            "instance": "cri-test", "entries": [saved], "phase": "open",
+        }
+        endpoints = [{"Enable": True, "AclEnable": False}, {"Enable": True, "AclEnable": True, "AclEntries": [saved]}]
+        with patch.object(b, "registry_public_endpoint", side_effect=endpoints), patch.object(cloud, "rpc") as api:
+            bootstrap.recover_analysis_pull_acl()
+        self.assertEqual(api.call_args.args, ("cr", "CreateInstanceEndpointAclPolicy"))
+        self.assertEqual(json.loads(api.call_args.kwargs["Entries"]), [saved])
+        self.assertNotIn("analysis_pull_acl", bootstrap.state)
+
+    def test_analysis_pull_does_not_offer_global_access_for_shared_instance(self):
+        cloud = Account()
+        bootstrap = b.Bootstrap(self.root, cloud)
+        bootstrap.record("acr", {"InstanceId": "cri-test"}, False)
+        endpoint = {"Enable": True, "Status": "RUNNING", "AclEnable": True,
+                    "Domains": ["test-registry.cn-hangzhou.cr.aliyuncs.com"],
+                    "AclEntries": [{"Entry": "192.0.2.13/32"}]}
+        registry = {"instance_id": "cri-test",
+                    "repository": "test-registry.cn-hangzhou.cr.aliyuncs.com/demo/analysis"}
+        with patch.object(b, "registry_public_endpoint", return_value=endpoint), patch("builtins.input") as confirm:
+            with bootstrap.analysis_pull_access(registry):
+                pass
+        confirm.assert_not_called()
+        self.assertEqual(cloud.writes, [])
+        self.assertNotIn("analysis_pull_acl", bootstrap.state)
+
+    def test_analysis_pull_recovery_keeps_other_all_ipv4_policy(self):
+        cloud = Account()
+        bootstrap = b.Bootstrap(self.root, cloud)
+        bootstrap.state["analysis_pull_acl"] = {"instance": "cri-test", "comment": "our-rule", "verified": True}
+        endpoint = {"Enable": True, "AclEntries": [{"Entry": "0.0.0.0/0", "Comment": "someone-else"}]}
+        with patch.object(b, "registry_public_endpoint", return_value=endpoint):
+            with self.assertRaisesRegex(b.CloudError, "无法确认全网规则的归属"):
+                bootstrap.recover_analysis_pull_acl()
+        self.assertEqual(cloud.writes, [])
+        self.assertIn("analysis_pull_acl", bootstrap.state)
+
     def test_acr_network_failure_shows_acl_and_rechecks_manual_login(self):
         cloud = Account()
         endpoint = {"Status": "RUNNING", "Enable": True, "AclEnable": True, "Domains": ["registry.invalid"],
@@ -819,9 +922,64 @@ class BootstrapTests(unittest.TestCase):
             instance.acr()
         order = next(call.kwargs for call in api.call_args_list if call.args[1] == "CreateInstance")
         self.assertEqual(order["ClientToken"], "original-token")
+        self.assertEqual(order["Parameter.1.Value"], "Basic")
         self.assertEqual(order["Parameter.2.Value"], instance.legacy_name)
         self.assertTrue(instance.name.startswith("qoder-byoc-sandbox-"))
         self.assertLessEqual(len(instance.name), 30)
+
+    def test_economy_scan_rejection_requires_fresh_approval_and_token(self):
+        cloud = Account()
+        instance = b.Bootstrap(self.root, cloud)
+        receipt = {"Code": "INSTANCE_TYPE_DO_NOT_SUPPORT_SCAN", "RequestId": "fixture"}
+        instance.state["approved_acr_order"] = instance.acr_order()
+        instance.state["operations"]["acr-purchase"] = {
+            "status": "done", "result": receipt, "token": "old-token",
+        }
+
+        with patch("builtins.input", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            instance.acr()
+        self.assertEqual(cloud.writes, [])
+        self.assertEqual(instance.state["operations"]["acr-purchase"]["status"], "rejected")
+
+        with patch("builtins.input", return_value="yes"), patch.object(cloud, "rpc", wraps=cloud.rpc) as rpc:
+            instance.acr()
+
+        order = next(call.kwargs for call in rpc.call_args_list if call.args[1] == "CreateInstance")
+        self.assertEqual(order["Parameter.1.Value"], "Economy")
+        self.assertEqual(order["Parameter.5.Code"], "image_scanner")
+        self.assertEqual(order["Parameter.5.Value"], "DISABLE")
+        self.assertNotEqual(order["ClientToken"], "old-token")
+        self.assertEqual(instance.state["completed_operations"][0]["acr-purchase"]["result"], receipt)
+        self.assertEqual(cloud.writes, ["CreateInstance"])
+
+    def test_code_only_scan_failure_is_recorded_as_rejected(self):
+        cloud = Account()
+        instance = b.Bootstrap(self.root, cloud)
+        receipt = {"Code": "INSTANCE_TYPE_DO_NOT_SUPPORT_SCAN", "RequestId": "fixture"}
+        original = cloud.rpc
+
+        def rpc(service, action, **params):
+            if action == "CreateInstance":
+                return receipt
+            return original(service, action, **params)
+
+        with patch("builtins.input", return_value="yes"), patch.object(cloud, "rpc", side_effect=rpc):
+            with self.assertRaisesRegex(b.CloudError, "经济版需要关闭镜像扫描"):
+                instance.acr()
+        operation = instance.state["operations"]["acr-purchase"]
+        self.assertEqual(operation["status"], "rejected")
+        self.assertEqual(operation["result"], receipt)
+
+    def test_scan_error_with_order_id_does_not_unlock_a_new_purchase(self):
+        cloud = Account()
+        instance = b.Bootstrap(self.root, cloud)
+        receipt = {"Code": "INSTANCE_TYPE_DO_NOT_SUPPORT_SCAN", "Data": {"OrderId": "order-fixture"}}
+        instance.state["operations"]["acr-purchase"] = {"status": "done", "result": receipt}
+        with patch("builtins.input") as confirm, self.assertRaisesRegex(b.CloudError, "核对订单"):
+            instance.acr()
+        confirm.assert_not_called()
+        self.assertEqual(cloud.writes, [])
+        self.assertEqual(instance.state["operations"]["acr-purchase"]["status"], "done")
 
     def test_acr_error_code_without_success_flag_is_reported(self):
         with self.assertRaisesRegex(b.ui.AcrError, "INSTANCE_NOT_EXIST.*找不到"):

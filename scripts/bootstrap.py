@@ -23,8 +23,10 @@ from urllib.parse import quote, quote_plus
 import urllib.request
 
 import onboarding as ui
+from qoder_byoc_sandbox_example.sandbox.registry import uses_public_registry
 
 RESOURCE_PREFIX = "qoder-byoc-sandbox-"
+ACR_SCAN_UNSUPPORTED = "INSTANCE_TYPE_DO_NOT_SUPPORT_SCAN"
 ACR_REFUND_PATH = "费用与成本 → 订单管理 → 退订管理"
 ACR_REFUND_DOC = "https://help.aliyun.com/zh/acr/product-overview/refund-policy"
 
@@ -41,9 +43,9 @@ FC_ZONES = {
 }
 
 
-def confirm(message, *, enter_skips=False):
+def confirm(message, *, enter_skips=False, skip_label="逐项选择"):
     print("\n准备执行：" + message)
-    prompt = "输入 yes 确认；回车逐项选择；Ctrl+C 退出：" if enter_skips else "输入 yes 确认；Ctrl+C 退出："
+    prompt = f"输入 yes 确认；回车{skip_label}；Ctrl+C 退出：" if enter_skips else "输入 yes 确认；Ctrl+C 退出："
     while True:
         answer = input(prompt).strip()
         if answer == "yes":
@@ -136,7 +138,9 @@ class Cloud:
                 OpenApiRequest(query=Utils.query(query)), RuntimeOptions(autoretry=False))["body"]
             if service == "cr":
                 ui.check_acr_response(action, result)
-            elif result.get("IsSuccess") is False or result.get("Success") is False or result.get("success") is False:
+            elif (service, action) != ("bssopenapi", "CreateInstance") and any(
+                result.get(key) is False for key in ("IsSuccess", "Success", "success")
+            ):
                 code = result.get('Code', result.get('code'))
                 raise CloudError(f"{action}: {code}; RequestId={result.get('RequestId')}", code)
             return result
@@ -307,7 +311,8 @@ class Bootstrap:
         except CloudError as exc:
             # An explicit permission/input rejection is retryable after fixing
             # it; a network timeout or server failure has an unknown outcome.
-            if any(x in str(exc.code).lower() for x in ("forbidden", "noprivilege", "accessdenied", "invalidparameter", "unauthorized")):
+            scan_rejected = name == "acr-purchase" and exc.code == ACR_SCAN_UNSUPPORTED
+            if scan_rejected or any(x in str(exc.code).lower() for x in ("forbidden", "noprivilege", "accessdenied", "invalidparameter", "unauthorized")):
                 self.state["operations"][key]["status"] = "rejected"
                 self.save()
             raise
@@ -445,9 +450,15 @@ class Bootstrap:
         if new_secret is not None:
             ui.write_env_values(self.root / "config/.env", {"E2B_API_KEY": new_secret})
 
-    def acr_order(self):
+    def acr_order(self, instance_type="Economy"):
         query = {"ProductCode": "acr", "ProductType": "acr_ee_public_cn", "SubscriptionType": "Subscription", "Period": 1, "RenewalStatus": "ManualRenewal"}
-        for i, (code, value) in enumerate([("InstanceType", "Basic"), ("InstanceName", self.name), ("Region", self.cloud.region), ("DefaultOssBucket", "true")], 1):
+        parameters = [
+            ("InstanceType", instance_type), ("InstanceName", self.name),
+            ("Region", self.cloud.region), ("DefaultOssBucket", "true"),
+        ]
+        if instance_type == "Economy":
+            parameters.append(("image_scanner", "DISABLE"))
+        for i, (code, value) in enumerate(parameters, 1):
             query[f"Parameter.{i}.Code"], query[f"Parameter.{i}.Value"] = code, value
         return query
 
@@ -474,9 +485,13 @@ class Bootstrap:
         return f"¥{price:,.2f}"
 
     def show_acr_order(self, order):
-        print(f"    ACR 基础版 · {order['Parameter.3.Value']} · 1 个月 · 手动续费")
+        instance_type = order["Parameter.1.Value"]
+        label = {"Economy": "经济版", "Basic": "基础版"}.get(instance_type, instance_type)
+        print(f"    ACR {label} · {order['Parameter.3.Value']} · 1 个月 · 手动续费")
         print(f"    目录价     {self.acr_list_price(order)}，确认后自动下单并支付，实际扣款以订单为准")
         print("    按量费用   默认 OSS 的存储与公网拉取流量另计")
+        if order.get("Parameter.5.Value") == "DISABLE":
+            print("    镜像扫描   关闭（经济版下单参数）")
 
     def approve_dedicated(self):
         if self.cloud.region not in FC_ZONES:
@@ -485,7 +500,7 @@ class Bootstrap:
         order = self.acr_order()
         print("\n  专用资源方案 · " + self.cloud.region)
         print(f"    执行环境   {ui.SANDBOX_TEAM_LABEL}（QoS Default）与{ui.TEAM_API_KEY_LABEL}")
-        print("    私有网络   VPC、交换机、安全组、ACR 拉取绑定")
+        print("    镜像拉取   经济版公网地址、临时拉取凭据")
         print("    镜像仓库   私有命名空间和仓库、推送入口、本机出口白名单")
         print("    后续演示   两个 Sandbox 按使用量计费，Qoder 用量按账号方案计")
         try:
@@ -502,15 +517,37 @@ class Bootstrap:
         self.state.update(setup_mode="new", approved_acr_order=order)
         self.save()
 
+    def submit_acr_order(self, query, token):
+        result = self.cloud.rpc("bssopenapi", "CreateInstance", ClientToken=token, **query)
+        code = str(result.get("Code") or result.get("code") or "")
+        if acr_scan_rejected(result):
+            self.state["operations"]["acr-purchase"]["result"] = result
+            raise CloudError(f"ACR 下单被拒绝（{code}）。经济版需要关闭镜像扫描。", code)
+        failed = any(result.get(key) is False for key in ("IsSuccess", "Success", "success"))
+        if failed or (code and code.casefold() not in {"success", "ok", "200"}):
+            request_id = result.get("RequestId") or result.get("requestId") or "unknown"
+            # A conflicting receipt must keep the previous idempotency token.
+            retry_code = None if code == ACR_SCAN_UNSUPPORTED or acr_order_has_identifier(result) else code
+            raise CloudError(
+                f"ACR 下单未确认（{code or '无错误码'}，RequestId={request_id}）。已保留原请求供核对。",
+                retry_code,
+            )
+        return result
+
     def acr(self):
-        instances = self.cloud.pages("cr", "ListInstance", "Instances")
-        rows = [r for r in instances if r.get("InstanceStatus") == "RUNNING" and r.get("InstanceSpecification") in {"Enterprise_Basic", "Enterprise_Standard", "Enterprise_Advanced"}]
         purchase = self.state["operations"].get("acr-purchase", {})
+        if purchase.get("status") == "done" and acr_scan_rejected(purchase.get("result", {})):
+            purchase["status"] = "rejected"
+            self.save()
         purchase_status = purchase.get("status")
-        order_data = purchase.get("result", {}).get("Data", purchase.get("result", {}).get("data", {}))
+        if purchase_status == "rejected":
+            print("  上次 ACR 下单已被拒绝；可复用已有实例，新购需重新确认。")
+        order_data = acr_order_data(purchase.get("result", {}))
         purchased_id = order_data.get("InstanceId") or order_data.get("instanceId")
         if purchase_status == "done" and not purchased_id:
             raise CloudError("历史 ACR 订单没有实例 ID。请先核对订单，再继续准备。")
+        instances = self.cloud.pages("cr", "ListInstance", "Instances")
+        rows = [r for r in instances if r.get("InstanceStatus") == "RUNNING" and acr_edition(r, self.state)]
         recorded = self.state["resources"].get("acr", {}).get("value", {}).get("InstanceId")
         historical_ids = {item.get("value", {}).get("InstanceId") for item in self.state.get("history", [])
                           if item.get("kind") == "acr"}
@@ -542,8 +579,11 @@ class Bootstrap:
             match = None
         elif replacing or self.reselect or (not match and not self.dedicated):
             rows.sort(key=lambda row: row["InstanceId"] != previous)
-            match = choose("选择同地域 ACR 企业版实例（经济版不适用）", rows,
-                           lambda r: f"{r['InstanceName']} / {r['InstanceId']}")
+            match = choose(
+                "选择同地域 ACR 企业版实例（新购为经济版）", rows,
+                lambda r: f"{r['InstanceName']} / {r['InstanceId']}"
+                + (" · 经济版" if acr_edition(r, self.state) == "economy" else ""),
+            )
         if match:
             if replacing:
                 self.dedicated = False
@@ -557,9 +597,14 @@ class Bootstrap:
             if approved:
                 query = approved
             else:
+                # Legacy ledgers without a saved quote used Basic. A pending
+                # order must retain its original payload and idempotency token.
                 saved = self.state["operations"]["acr-purchase"]
+                query = self.acr_order("Basic")
                 query["Parameter.2.Value"] = saved.get("resource_name", self.legacy_name)
-        elif replacing or self.reselect or (purchase_status != "done" and self.state.get("approved_acr_order") != query):
+        elif purchase_status == "rejected" or replacing or self.reselect or (
+            purchase_status != "done" and self.state.get("approved_acr_order") != query
+        ):
             if any(row.get("InstanceName") == self.name for row in instances):
                 query["Parameter.2.Value"] = RESOURCE_PREFIX + uuid.uuid4().hex[:10]
             print("\n  新购 ACR")
@@ -569,11 +614,14 @@ class Bootstrap:
             self.state["approved_acr_order"] = query
             if purchase_status == "done":
                 self.archive_operation("acr-purchase")
+            elif purchase_status == "rejected":
+                rejected = self.state["operations"].pop("acr-purchase")
+                self.state.setdefault("completed_operations", []).append({"acr-purchase": rejected})
             self.save()
         result = self.mutate("acr-purchase", "自动下单并支付上述 ACR 实例；OSS及后续使用可能另有费用。",
-                             lambda token: self.cloud.rpc("bssopenapi", "CreateInstance", ClientToken=token, **query), True, confirmed=True,
+                             lambda token: self.submit_acr_order(query, token), True, confirmed=True,
                              resource_name=query["Parameter.2.Value"])
-        data = result.get("Data", result.get("data", {}))
+        data = acr_order_data(result)
         instance_id = data.get("InstanceId", data.get("instanceId"))
         if not instance_id:
             raise CloudError("订单已记录但未返回实例 ID；请核对订单，禁止重复购买。")
@@ -869,7 +917,9 @@ class Bootstrap:
                 for action, label, identity in entries:
                     print(f"    [{action}] {label} · {identity}")
         purchase = self.state["operations"].get("acr-purchase", {})
-        has_paid_acr = purchase.get("status") == "done" or any(r["kind"] == "acr" and r.get("owned") for r, _ in remaining)
+        has_paid_acr = (
+            purchase.get("status") == "done" and not acr_scan_rejected(purchase.get("result", {}))
+        ) or any(r["kind"] == "acr" and r.get("owned") for r, _ in remaining)
         if has_paid_acr:
             print(f"  预付费 ACR 实例需在「{ACR_REFUND_PATH}」核对订单并手动退订。")
             print("  费用与成本 https://usercenter2.aliyun.com/home")
@@ -995,6 +1045,165 @@ class Bootstrap:
         return ensure_registry_login(self.cloud, instance, repository, interactive=True,
                                      prepare_access=prepare_access, prefer_existing=prefer_existing)
 
+    def recover_analysis_pull_acl(self):
+        rule = self.state.get("analysis_pull_acl")
+        if not rule:
+            return
+        instance = rule["instance"]
+        url = f"https://cr.console.aliyun.com/{self.cloud.region}/instance/{instance}/acl"
+        try:
+            endpoint = registry_public_endpoint(self.cloud, instance)
+        except CloudError as exc:
+            if str(exc.code).upper() != "INSTANCE_NOT_EXIST":
+                raise
+        else:
+            if "entries" in rule:
+                self.restore_analysis_pull_rules(rule, endpoint, url)
+            else:
+                self.remove_legacy_analysis_pull_rule(rule, endpoint, url)
+        self.state.pop("analysis_pull_acl")
+        self.save()
+
+    def restore_analysis_pull_rules(self, rule, endpoint, url):
+        current = {row["Entry"] for row in endpoint.get("AclEntries") or []}
+        missing = [row for row in rule["entries"] if row["Entry"] not in current]
+        loopback = ipaddress.IPv4Address("127.0.0.1")
+        errors = []
+        # Restore a real access restriction before restoring the default loopback entry.
+        for restore_loopback in (False, True):
+            group = [row for row in missing if (loopback in ipaddress.ip_network(row["Entry"])) == restore_loopback]
+            if not group:
+                continue
+            try:
+                self.cloud.rpc("cr", "CreateInstanceEndpointAclPolicy", InstanceId=rule["instance"],
+                               EndpointType="internet", ModuleName="Registry", Entries=json.dumps(group))
+            except CloudError as exc:
+                errors.append(str(exc.code))
+
+        expected = {row["Entry"] for row in rule["entries"]}
+
+        def restored():
+            current = registry_public_endpoint(self.cloud, rule["instance"])
+            entries = {row["Entry"] for row in current.get("AclEntries") or []}
+            return expected <= entries and (not current.get("Enable") or current.get("AclEnable") is True)
+
+        if missing or endpoint.get("Enable") and not endpoint.get("AclEnable"):
+            if errors and not restored():
+                raise CloudError(f"恢复 ACR 白名单失败（{', '.join(errors)}）。请在控制台核对 {url}")
+            self.wait(f"等待 ACR 白名单恢复 {url}", restored, seconds=90)
+            print("  ✓ 已恢复 Analysis 构建前的 ACR 白名单。")
+        if (rule.get("phase") == "removing" and time.time() - rule["started_at"] < 90):
+            raise CloudError(f"白名单删除请求仍待确认，已保留恢复记录。请核对 {url}")
+
+    def remove_legacy_analysis_pull_rule(self, rule, endpoint, url):
+        if endpoint.get("Enable") and "AclEntries" not in endpoint:
+            raise CloudError(f"ACR 未返回白名单，暂时保留临时规则记录。请核对 {url}")
+        instance = rule["instance"]
+        entries = endpoint.get("AclEntries", [])
+        allow_all = next((row for row in entries if row.get("Entry") == "0.0.0.0/0"), None)
+        if allow_all is not None:
+            if allow_all.get("Comment") != rule["comment"]:
+                raise CloudError(f"无法确认全网规则的归属，请核对 ACR 公网访问控制 {url}")
+            if not any(row.get("Entry") and row["Entry"] != "0.0.0.0/0" for row in entries):
+                raise CloudError(f"请先恢复原有白名单，再移除临时规则 {url}")
+            try:
+                self.cloud.rpc("cr", "DeleteInstanceEndpointAclPolicy", InstanceId=instance,
+                               EndpointType="internet", ModuleName="Registry",
+                               Entries=json.dumps([{"Entry": "0.0.0.0/0"}]))
+            except CloudError as exc:
+                raise CloudError(f"撤回 ACR 临时公网规则失败（{exc.code}）。请核对 {url}") from None
+
+            def rule_removed():
+                current = registry_public_endpoint(self.cloud, instance)
+                return "AclEntries" in current and not any(
+                    row.get("Entry") == "0.0.0.0/0" for row in current["AclEntries"]
+                )
+
+            self.wait(f"等待撤回 ACR 临时公网规则 {url}", rule_removed, seconds=90)
+            print("  ✓ 已撤回 Analysis 构建的临时公网规则。")
+        elif not rule.get("verified") and time.time() - rule["started_at"] < 90:
+            raise CloudError(f"临时规则写入结果待确认，请核对控制台或 90 秒后重跑 {url}")
+
+    @contextlib.contextmanager
+    def suspend_analysis_pull_allowlist(self, instance, entries):
+        expected = {row["Entry"]: row.get("Comment") or "" for row in entries}
+        current = registry_public_endpoint(self.cloud, instance)
+        current_rules = {row["Entry"]: row.get("Comment") or "" for row in current.get("AclEntries") or []}
+        if not registry_endpoint_ready(current) or not current.get("AclEnable") or current_rules != expected:
+            raise CloudError("ACR 公网规则已变化，请重跑并核对后再确认。")
+        saved = [{"Entry": cidr, "Comment": comment} for cidr, comment in expected.items()]
+        rule = {"instance": instance, "entries": saved, "phase": "removing", "started_at": time.time()}
+        self.state["analysis_pull_acl"] = rule
+        self.save()
+
+        def allowlist_empty():
+            current = registry_public_endpoint(self.cloud, instance)
+            return registry_endpoint_ready(current) and (
+                current.get("AclEnable") is False or current.get("AclEntries") == []
+            )
+
+        try:
+            try:
+                self.cloud.rpc("cr", "DeleteInstanceEndpointAclPolicy", InstanceId=instance,
+                               EndpointType="internet", ModuleName="Registry",
+                               Entries=json.dumps([{"Entry": row["Entry"]} for row in saved]))
+            except CloudError as exc:
+                code = str(exc.code).lower()
+                if any(part in code for part in ("invalid", "forbidden", "noprivilege", "accessdenied")):
+                    rule["phase"] = "rejected"
+                    self.save()
+                raise
+            self.wait("等待 ACR 公网白名单暂时移除", allowlist_empty, seconds=90)
+            rule["phase"] = "open"
+            self.save()
+            yield
+        except BaseException:
+            try:
+                self.recover_analysis_pull_acl()
+            except Exception as cleanup_error:
+                print(f"  ⚠ {cleanup_error}", file=sys.stderr, flush=True)
+            raise
+        else:
+            self.recover_analysis_pull_acl()
+
+    @contextlib.contextmanager
+    def analysis_pull_access(self, registry):
+        self.recover_analysis_pull_acl()
+        instance = registry["instance_id"]
+        endpoint = registry_public_endpoint(self.cloud, instance)
+        if not registry_endpoint_ready(endpoint):
+            raise CloudError("ACR 公网入口尚未就绪，云端暂时无法拉取镜像。")
+        registry_public_host(endpoint, registry["repository"])
+        entries = endpoint.get("AclEntries", [])
+        if not endpoint.get("AclEnable") or not entries or any(row.get("Entry") == "0.0.0.0/0" for row in entries):
+            yield
+            return
+        url = f"https://cr.console.aliyun.com/{self.cloud.region}/instance/{instance}/acl"
+        print("  Analysis 的云端构建器也需要通过 ACR 公网白名单。")
+        print(f"  ACR 公网访问控制 {url}")
+        resources = self.state["resources"]
+        acr = resources.get("acr", {})
+        repo = resources.get("repository", {})
+        owned = repo.get("value", {})
+        if (acr.get("owned") and acr.get("value", {}).get("InstanceId") == instance
+                and repo.get("owned") and owned.get("InstanceId") == instance):
+            repos = self.cloud.pages("cr", "ListRepository", "Repositories", InstanceId=instance)
+            _, namespace, name = registry["repository"].split("/")
+            if len(repos) == 1 and owned.get("RepoId") and (
+                repos[0].get("RepoId"), repos[0].get("RepoNamespaceName"),
+                repos[0].get("RepoName"), repos[0].get("RepoType"),
+            ) == (owned["RepoId"], namespace, name, "PRIVATE"):
+                if confirm(
+                    "仅在本次 Analysis 构建期间暂时移除 ACR 公网白名单。期间公网 IPv4 可连接，"
+                    "仓库仍需登录。构建结束后恢复原规则。",
+                    enter_skips=True, skip_label="沿用现有白名单",
+                ):
+                    with self.suspend_analysis_pull_allowlist(instance, entries):
+                        yield
+                    return
+        print("  沿用现有白名单。若云端拉取失败，请在 ACR 放行 Agent Sandbox 构建出口。")
+        yield
+
     def prepare_public_acl(self, instance, endpoint):
         addresses = public_egress_ipv4s()
         if not endpoint.get("AclEnable"):
@@ -1035,6 +1244,39 @@ class Bootstrap:
                 operation["verified"] = True
         self.save()
         print("  ✓ ACR 公网白名单已核验。")
+
+
+def acr_order_data(result):
+    return next((result[key] for key in ("Data", "data") if isinstance(result.get(key), dict)), {})
+
+
+def acr_order_has_identifier(result):
+    identifiers = ("InstanceId", "instanceId", "OrderId", "orderId")
+    return any(source.get(key) for source in (result, acr_order_data(result)) for key in identifiers)
+
+
+def acr_scan_rejected(result):
+    if (result.get("Code") or result.get("code")) != ACR_SCAN_UNSUPPORTED or any(
+        result.get(key) is True for key in ("IsSuccess", "Success", "success")
+    ):
+        return False
+    return not acr_order_has_identifier(result)
+
+
+def acr_edition(instance, state):
+    specification = (instance.get("InstanceSpecification") or "").casefold().removeprefix("enterprise_")
+    if specification == "economy":
+        return "economy"
+    if specification in {"basic", "standard", "advanced"}:
+        return "enterprise"
+    # A paid order gives the exact SKU even if ListInstance omits the new enum.
+    purchase = state.get("operations", {}).get("acr-purchase", {})
+    order_data = acr_order_data(purchase.get("result", {}))
+    paid_instance = order_data.get("InstanceId") or order_data.get("instanceId")
+    if (purchase.get("status") == "done" and paid_instance and paid_instance == instance.get("InstanceId")
+            and state.get("approved_acr_order", {}).get("Parameter.1.Value") == "Economy"):
+        return "economy"
+    return None
 
 
 def registry_public_endpoint(cloud, instance):
@@ -1107,7 +1349,7 @@ def ensure_registry_login(cloud, instance, repository=None, *, interactive=False
                 raise CloudError("ACR 公网入口尚未生效，请等待控制台显示运行中后重试。", "AcrEndpoint")
             host = registry_public_host(endpoint, repository)
             if not docker_engine_is_ready():
-                raise CloudError("当前 Docker 引擎不可用。请启动 Docker Desktop 或检查 Docker context，等 docker version 能显示 Server 后重试。", "DockerEngine")
+                raise CloudError("当前 Docker 引擎不可用。请启动 Docker 引擎或检查 Docker context，等 docker version 能显示 Server 后重试。", "DockerEngine")
             if prepare_access:
                 prepare_access(endpoint)
             if check_existing and docker_login_is_valid(host):
@@ -1251,7 +1493,7 @@ def docker_password_login(host, username, password):
     elif any(word in error for word in ("unauthorized", "authentication required", "forbidden", "denied", "401", "403")):
         message, code = "ACR 拒绝 Docker 登录。请核对 Registry 凭证、访问权限和公网白名单。", "DockerAuth"
     else:
-        message, code = f"Docker 登录 ACR 失败（退出码 {result.returncode}，Registry {host}）。请结合上述报错核对 Docker Desktop 和 ACR 公网入口。", "DockerLogin"
+        message, code = f"Docker 登录 ACR 失败（退出码 {result.returncode}，Registry {host}）。请结合上述报错核对 Docker 引擎和 ACR 公网入口。", "DockerLogin"
     raise docker_login_failure(message, code, result.stdout, result.stderr, username, password)
 
 
@@ -1325,11 +1567,17 @@ def resource_issues(connection, cloud, registry, state):
     """Check selected IDs without interpreting a failed query as absence."""
     key = local_team_key_receipt(connection, state).get("value", {})
     issues = team_key_issues(connection, cloud, registry["team_id"], key)
+    if registry.get("edition") == "personal":
+        ui.validate_personal_repository(registry["repository"], registry["region"])
+        return issues
 
     instance = registry["instance_id"]
     instances = cloud.pages("cr", "ListInstance", "Instances")
-    if not any(row["InstanceId"] == instance and row.get("InstanceStatus") == "RUNNING"
-               and row.get("InstanceSpecification") in {"Enterprise_Basic", "Enterprise_Standard", "Enterprise_Advanced"} for row in instances):
+    if not any(
+        row["InstanceId"] == instance and row.get("InstanceStatus") == "RUNNING"
+        and acr_edition(row, state) == registry.get("edition", "enterprise")
+        for row in instances
+    ):
         issues["acr"] = f"ACR {instance} 不存在或尚不可用"
     else:
         host, namespace, name = registry["repository"].split("/")
@@ -1345,7 +1593,7 @@ def resource_issues(connection, cloud, registry, state):
             issues["repository"] = f"ACR 私有仓库 {namespace}/{name} 不存在或不可用"
 
     vpc, switch, sg = (registry.get(key) for key in ui.NETWORK_KEYS)
-    if vpc:
+    if vpc and not uses_public_registry(registry):
         region = registry["region"]
         vpcs = cloud.pages("vpc", "DescribeVpcs", "Vpcs.Vpc", RegionId=region)
         if not any(row["VpcId"] == vpc and row.get("Status", "Available") == "Available" for row in vpcs):
@@ -1387,6 +1635,78 @@ def locked(root):
         yield
 
 
+def validate_qoder_pat(base_url, current):
+    from qoder_byoc_sandbox_example.qoder.client import API, APIError
+
+    def prompt(previous=""):
+        return ui.prompt_value("Qoder PAT", previous, secret=True, field="QODER_ACCESS_TOKEN",
+                               show_hint=False, hidden=True)
+
+    token = prompt(current)
+    while True:
+        try:
+            API(base_url, token).request("GET", "/models")
+            return token
+        except APIError as exc:
+            if exc.status in {401, 403}:
+                reason = "PAT 无效或已过期" if exc.status == 401 else "访问受限，请核对 Qoder 账号和权限"
+                print(f"  Qoder HTTP {exc.status}：{reason}。请重新输入 PAT，或输入 open 打开获取入口。")
+                token = prompt()
+                continue
+            if exc.status != 429 and not 500 <= exc.status <= 599:
+                raise
+            print(f"  Qoder HTTP {exc.status}，服务暂不可用。")
+        except RuntimeError as exc:
+            if str(exc) != "Qoder network request failed or timed out":
+                raise
+            print("  Qoder 请求超时或连接失败，请检查网络。")
+        input("  按回车使用当前 PAT 重试，Ctrl+C 退出：")
+
+
+def prepare_personal_registry(root, registry):
+    region = registry["region"]
+    console = f"https://cr.console.aliyun.com/{region}/instances"
+    ui.config_section("2.4 · ACR 个人版", f"实例列表 → {region} → 个人版")
+    print("  首次使用：仓库管理 → 命名空间 → 创建，再到镜像仓库 → 创建，选「私有 / 本地仓库」。")
+    print("  从仓库详情复制公网地址（域名/命名空间/仓库名），去掉 https:// 和 :tag。")
+    print(f"  {console} · open 打开 · ? 查看步骤")
+    existing = registry.get("repository") if registry.get("edition") == "personal" else ""
+    while True:
+        repository = ui.prompt_value("ACR 个人版完整公网仓库地址", existing,
+                                     field="personal_repository", show_hint=False, url=console)
+        try:
+            host = ui.validate_personal_repository(repository, region)
+            break
+        except ValueError as exc:
+            print("  " + str(exc))
+    path = root / "config/.env.registry"
+    saved = ui.dotenv_values(path, interpolate=False)
+    if saved.get("ACR_PERSONAL_HOST") != host:
+        saved = {}
+    ui.config_section("2.4 · 登录凭证", ui.PERSONAL_ACR_CREDENTIALS)
+    print(f"  确认控制台 docker login 的域名是 {host}。")
+    print("  登录名用 --username 后面的值，密码用在该页设置的固定密码。忘记密码可在该页重置。")
+    while True:
+        username = ui.prompt_value("ACR 个人版 Registry 登录名", saved.get("ACR_PERSONAL_USERNAME"),
+                                   field="personal_registry_username", show_hint=False, url=console)
+        password = ui.prompt_value("ACR 个人版 Registry 固定密码", saved.get("ACR_PERSONAL_PASSWORD"),
+                                   secret=True, field="personal_registry_password", show_hint=False,
+                                   hidden=True, url=console)
+        try:
+            docker_password_login(host, username, password)
+            break
+        except CloudError as exc:
+            if exc.code != "DockerAuth":
+                raise
+            print(f"  ACR 拒绝登录 {host}。核对控制台 docker login 的域名和用户名，再重试固定密码。")
+            saved = {}
+    ui.write_env_values(path, {"ACR_PERSONAL_HOST": host, "ACR_PERSONAL_USERNAME": username,
+                               "ACR_PERSONAL_PASSWORD": password})
+    registry.update(edition="personal", repository=repository, instance_id="",
+                    **dict.fromkeys(ui.NETWORK_KEYS, ""))
+    print("  ✓ ACR 个人版公网登录通过。沙箱拉取将在模板构建阶段验证。")
+
+
 def run(root):
     root = Path(root)
     if ui.local_run_state(root) in {"recorded", "partial"}:
@@ -1400,16 +1720,17 @@ def run(root):
     region = ui.prompt_value("阿里云地域", registry.get("region") or "cn-hangzhou", field="region", show_hint=False)
     if not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)+", region):
         raise CloudError("地域格式不正确。")
-    connection["QODER_ACCESS_TOKEN"] = ui.prompt_value("Qoder PAT", connection.get("QODER_ACCESS_TOKEN") or os.environ.get("QODER_ACCESS_TOKEN"), secret=True, field="QODER_ACCESS_TOKEN", show_hint=False)
     # Read-only Qoder check happens before any Alibaba Cloud mutation.
-    from qoder_byoc_sandbox_example.qoder.client import API
     import tomllib
     app = tomllib.loads((root / "config/app.toml").read_text())
-    API(app["qoder"]["base_url"], connection["QODER_ACCESS_TOKEN"]).request("GET", "/models")
+    connection["QODER_ACCESS_TOKEN"] = validate_qoder_pat(
+        app["qoder"]["base_url"], connection.get("QODER_ACCESS_TOKEN") or os.environ.get("QODER_ACCESS_TOKEN")
+    )
     print("  ✓ Qoder 授权可用；接下来查询阿里云资源。")
     with locked(root):
         cloud = Cloud(credentials, region)
         b = Bootstrap(root, cloud)
+        b.recover_analysis_pull_acl()
         b.reselect = True
         if registry.get("region") == region:
             if registry.get("team_id"):
@@ -1453,20 +1774,35 @@ def prepare_resources(bootstrap, registry, issues):
             ui.write_toml_values(root / "config/registry.toml", {"team_id": registry["team_id"]})
         if "acr" in steps:
             ui.config_section("2.4 · 准备镜像仓库实例", "选择 ACR 后先核验本机 Docker 公网登录。")
-            registry["instance_id"] = bootstrap.acr()["InstanceId"]
-            steps.update(("network", "repository"))
-        if verified_acr != registry["instance_id"]:
-            if "acr" not in steps:
-                ui.config_section("2.4 · 核验 ACR 公网登录", "检查当前 Docker 环境的登录，未登录时使用临时凭证。")
-            repository = None if "repository" in steps else registry.get("repository")
-            public_host = bootstrap.prepare_registry_login(registry["instance_id"], repository, prefer_existing=True)
-            verified_acr = registry["instance_id"]
-        if "network" in steps:
-            ui.config_section("2.5 · 接通镜像拉取网络", "选择 VPC、交换机和安全组。")
-            registry.update(bootstrap.network(registry["instance_id"]))
-        if "repository" in steps:
-            ui.config_section("2.6 · 确定镜像存放位置", "选择私有仓库并核对本机推送入口。")
-            registry["repository"] = bootstrap.repository(registry["instance_id"], public_host)
+            personal = "使用 ACR 个人版（推荐首次体验）"
+            enterprise = "使用 ACR 企业版（复用已有实例，或确认后新购经济版）"
+            options = [enterprise, personal] if registry.get("instance_id") else [personal, enterprise]
+            if options[choose_number("选择 Analysis 镜像仓库", options) - 1] == personal:
+                prepare_personal_registry(root, registry)
+            else:
+                instance = bootstrap.acr()
+                edition = acr_edition(instance, bootstrap.state)
+                if edition is None:
+                    raise CloudError("无法识别已选 ACR 实例规格，请在控制台核对实例状态与规格。")
+                registry.update(edition=edition, instance_id=instance["InstanceId"])
+                steps.add("repository")
+                if uses_public_registry(registry):
+                    registry.update(dict.fromkeys(ui.NETWORK_KEYS, ""))
+                else:
+                    steps.add("network")
+        if registry.get("edition") != "personal":
+            if verified_acr != registry["instance_id"]:
+                if "acr" not in steps:
+                    ui.config_section("2.4 · 核验 ACR 公网登录", "检查当前 Docker 环境的登录，未登录时使用临时凭证。")
+                repository = None if "repository" in steps else registry.get("repository")
+                public_host = bootstrap.prepare_registry_login(registry["instance_id"], repository, prefer_existing=True)
+                verified_acr = registry["instance_id"]
+            if "network" in steps and not uses_public_registry(registry):
+                ui.config_section("2.5 · 接通镜像拉取网络", "选择 VPC、交换机和安全组。")
+                registry.update(bootstrap.network(registry["instance_id"]))
+            if "repository" in steps:
+                ui.config_section("2.6 · 确定镜像存放位置", "选择私有仓库并核对本机推送入口。")
+                registry["repository"] = bootstrap.repository(registry["instance_id"], public_host)
         ui.write_env_values(root / "config/.env", {
             "E2B_API_URL": f"https://api.{cloud.region}.sandbox.aliyuncs.com",
             "E2B_DOMAIN": f"{cloud.region}.sandbox.aliyuncs.com",
@@ -1488,7 +1824,9 @@ def uninstall(root):
             print("✓ 本项目准备资源已回收。请按此前清单核对保留资源和费用。")
             return
         _, credentials, registry = ui.load_local(root)
-        Bootstrap(root, Cloud(credentials, registry["region"])).uninstall()
+        bootstrap = Bootstrap(root, Cloud(credentials, registry["region"]))
+        bootstrap.recover_analysis_pull_acl()
+        bootstrap.uninstall()
 
 
 def egress_allows_https(rules):

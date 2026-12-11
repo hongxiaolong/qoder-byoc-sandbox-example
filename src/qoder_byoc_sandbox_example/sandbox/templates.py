@@ -27,6 +27,7 @@ from qoder_byoc_sandbox_example.settings import (
     safe_error,
 )
 from .client import opts
+from .registry import registry_rpc, uses_public_registry
 
 
 def profile(kind):
@@ -134,7 +135,7 @@ def push_image(image, *, attempts=3, retry_delays=(2, 5)):
             time.sleep(delay)
             continue
         guidance = (
-            "请检查 Docker Desktop 的代理/VPN 和网络连接后重新运行 ./start.sh。"
+            "请检查 Docker 引擎的代理/VPN 和网络连接后重新运行 ./start.sh。"
             if retryable else
             "请根据上面的 Docker 错误检查仓库登录、权限、证书或镜像配置，再重新运行 ./start.sh。"
         )
@@ -184,6 +185,27 @@ def browser():
     print("Browser template ready:", build.template_id)
 
 
+def economy_registry_auth(config, region, instance):
+    from alibabacloud_tea_openapi.client import Client
+    from alibabacloud_tea_openapi.models import Config
+
+    response = registry_rpc(
+        Client(Config(
+            access_key_id=config.access_key_id,
+            access_key_secret=config.access_key_secret,
+            security_token=config.security_token,
+            endpoint=f"cr.{region}.aliyuncs.com",
+            region_id=region,
+        )),
+        "GetAuthorizationToken",
+        {"InstanceId": instance},
+    )
+    username, password = response.get("TempUsername"), response.get("AuthorizationToken")
+    if response.get("IsSuccess") is False or not username or not password:
+        raise ValueError("ACR 经济版未返回拉取凭据，请核对 cr:GetAuthorizationToken 权限。")
+    return username, password
+
+
 def analysis(*, use_docker_login=False):
     from alibabacloud_sandbox20260820 import models
     from alibabacloud_sandbox20260820.client import Client
@@ -203,16 +225,39 @@ def analysis(*, use_docker_login=False):
     for key in ["repository", "team_id"]:
         if not resources.get(key):
             raise ValueError("请在 config/registry.toml 填写 " + key)
+    personal = resources.get("edition") == "personal"
+    # ACR Personal can reject the OCI attestation manifest on push.
+    attestation_flags = ["--provenance=false", "--sbom=false"] if personal else []
+    economy = resources.get("edition") == "economy"
+    public_registry = uses_public_registry(resources)
+    if economy and not resources.get("instance_id"):
+        raise ValueError("请在 config/registry.toml 填写 ACR 经济版 instance_id。")
+    if personal:
+        host = resources["repository"].split("/")[0]
+        if secrets.get("ACR_PERSONAL_HOST") != host or not all(
+            secrets.get(key) for key in ("ACR_PERSONAL_USERNAME", "ACR_PERSONAL_PASSWORD")
+        ):
+            raise ValueError("ACR 个人版拉取凭据缺失或域名不匹配，请重新配置个人版仓库。")
     network_keys = ["vpc_id", "vswitch_id", "security_group_id"]
-    if any(resources.get(key) for key in network_keys) and not all(
+    if not public_registry and any(resources.get(key) for key in network_keys) and not all(
         resources.get(key) for key in network_keys
     ):
         raise ValueError("VPC、vSwitch 和安全组三项必须一起填写")
     tag = "analysis-" + source_digest()
     repository = resources["repository"].rstrip(":/")
-    push_repository = repository.replace("-registry-vpc.", "-registry.")
+    push_repository = repository if public_registry else repository.replace("-registry-vpc.", "-registry.")
+    pull_repository = repository if public_registry else repository.replace("-registry.", "-registry-vpc.")
     image = push_repository + ":" + tag
-    server_image = repository.replace("-registry.", "-registry-vpc.") + ":" + tag
+    server_image = pull_repository + ":" + tag
+    username = secrets.get("ACR_PERSONAL_USERNAME" if personal else "ACR_USERNAME")
+    password = secrets.get("ACR_PERSONAL_PASSWORD" if personal else "ACR_PASSWORD")
+    config = config_models.Config(
+        access_key_id=secrets["ALIBABA_CLOUD_ACCESS_KEY_ID"],
+        access_key_secret=secrets["ALIBABA_CLOUD_ACCESS_KEY_SECRET"],
+        security_token=secrets.get("ALIBABA_CLOUD_SECURITY_TOKEN") or None,
+        region_id=resources["region"],
+        endpoint=f"sandbox.{resources['region']}.aliyuncs.com",
+    )
     try:
         subprocess.run(
             [
@@ -221,6 +266,7 @@ def analysis(*, use_docker_login=False):
                 "build",
                 "--platform",
                 "linux/amd64",
+                *attestation_flags,
                 "--load",
                 "-t",
                 image,
@@ -231,30 +277,29 @@ def analysis(*, use_docker_login=False):
             cwd=ROOT,
             check=True,
         )
-        if not use_docker_login and secrets.get("ACR_USERNAME") and secrets.get("ACR_PASSWORD"):
+        if economy and not use_docker_login:
+            username, password = economy_registry_auth(config, resources["region"], resources["instance_id"])
+            secrets["ACR_TEMP_PUSH_TOKEN"] = password
+        if not use_docker_login and username and password:
             subprocess.run(
                 [
                     "docker",
                     "login",
                     push_repository.split("/")[0],
                     "-u",
-                    secrets["ACR_USERNAME"],
+                    username,
                     "--password-stdin",
                 ],
-                input=secrets["ACR_PASSWORD"].encode(),
+                input=(password + "\n").encode(),
                 check=True,
                 capture_output=True,
             )
         else:
             print("Using existing Docker registry login", flush=True)
         push_image(image)
-        config = config_models.Config(
-            access_key_id=secrets["ALIBABA_CLOUD_ACCESS_KEY_ID"],
-            access_key_secret=secrets["ALIBABA_CLOUD_ACCESS_KEY_SECRET"],
-            security_token=secrets.get("ALIBABA_CLOUD_SECURITY_TOKEN") or None,
-            region_id=resources["region"],
-            endpoint="sandbox." + resources["region"] + ".aliyuncs.com",
-        )
+        if economy:
+            username, password = economy_registry_auth(config, resources["region"], resources["instance_id"])
+            secrets["ACR_TEMP_PULL_TOKEN"] = password
         client = Client(config)
         fields = dict(
             image=server_image,
@@ -262,9 +307,13 @@ def analysis(*, use_docker_login=False):
             start_command=cfg["start_command"],
             ready_command=cfg["ready_command"],
         )
-        if resources.get("instance_id"):
+        if public_registry:
+            fields["registry_config"] = models.CreateTemplateRegistryConfig(
+                auth_config=models.CreateTemplateRegistryAuthConfig(user_name=username, password=password)
+            )
+        elif resources.get("instance_id"):
             fields["acr_instance_id"] = resources["instance_id"]
-        if resources.get("vpc_id"):
+        if not public_registry and resources.get("vpc_id"):
             fields["registry_config"] = models.CreateTemplateRegistryConfig(
                 network_config=models.CreateTemplateRegistryNetworkConfig(
                     vpc_id=resources["vpc_id"],
@@ -310,7 +359,7 @@ def analysis(*, use_docker_login=False):
                 previous = status
             if status == "error":
                 saved["analysis_build_status"] = "error"
-                saved["analysis_build_error"] = item.body.status.reason.message
+                saved["analysis_build_error"] = safe_error(item.body.status.reason.message, secrets)
                 store(saved)
                 raise RuntimeError(saved["analysis_build_error"])
             if status == "ready":

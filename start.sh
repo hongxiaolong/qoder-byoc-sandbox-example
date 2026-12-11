@@ -228,7 +228,11 @@ on_exit() {
   if [[ "$code" -ne 0 && "$SIGNAL_EXIT" -eq 0 ]]; then
     warn "第 $_STAGE_INDEX 阶段出现错误，流程已暂停；已有配置和资源记录保留。"
     say "请检查上面的错误；不会跳过检查或自动重复云端操作。不要删除 var/state/。"
-    if [[ -f "$PROJECT_ROOT/var/state/run.json" ]]; then
+    if [[ -f "$PROJECT_ROOT/var/state/run.json" ]] && "$VENV_PYTHON" -c '
+import json
+from pathlib import Path
+raise SystemExit(0 if not json.loads(Path("var/state/run.json").read_text()).get("cleaned") else 1)
+' 2>/dev/null; then
       say "需回收本轮运行时：.venv/bin/qoder-byoc-sandbox-example cleanup"
     elif [[ -f "$PROJECT_ROOT/var/state/bootstrap.json" ]]; then
       say "基础资源记录：var/state/bootstrap.json；退出不会自动撤销已创建的账号资源。"
@@ -343,10 +347,22 @@ if "$VENV_PYTHON" -c 'import json, pathlib, sys; p=pathlib.Path("var/state/run.j
   done
 fi
 if [[ "$KEEP_CONFIG" -eq 0 ]]; then
-  until command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && docker buildx version >/dev/null 2>&1; do
-    warn "请先安装并启动 Docker 与 Buildx，再准备云资源；本机就绪前不新建收费资源。"
-    open_url "https://www.docker.com/products/docker-desktop/"
-    pause "安装并启动后按回车重检；Ctrl+C 退出。"
+  while true; do
+    if ! command -v docker >/dev/null 2>&1; then
+      warn "未找到 docker 命令，请安装 Docker CLI。"
+    elif ! docker info >/dev/null 2>&1; then
+      warn "无法连接 Docker 引擎，请检查服务、当前 Docker context 和访问权限。"
+    elif ! docker buildx version >/dev/null 2>&1; then
+      warn "未找到可用的 Docker Buildx 插件。"
+    else
+      break
+    fi
+    if [[ "$(uname -s)" == "Linux" ]]; then
+      note "Linux 可使用 Docker Engine + Buildx：https://docs.docker.com/engine/install/"
+    else
+      note "可沿用现有 Docker 引擎；安装指引：https://docs.docker.com/get-docker/"
+    fi
+    pause "修正后按回车重检；Ctrl+C 退出。"
   done
   "$VENV_PYTHON" "$PROJECT_ROOT/scripts/bootstrap.py"
 fi
@@ -368,7 +384,7 @@ if [[ "$RESTORE_COMPLETED" -eq 0 ]]; then
   if [[ "$KEEP_CONFIG" -eq 1 ]]; then
     say "✓ 当前运行已就绪，沿用其现有模板和实例，不重复构建。"
   else
-    say "先核对私有仓库和镜像拉取通路；已就绪且匹配当前代码的模板直接复用。"
+    say "核对仓库配置；已就绪且匹配当前代码的模板直接复用。"
     pause "现在准备仓库和两个 Sandbox 模板：按回车继续，Ctrl+C 退出。"
     helper template-team-check
     helper prepare-registry --verify-only
@@ -391,8 +407,9 @@ if [[ "$RESTORE_COMPLETED" -eq 0 ]]; then
           note "首次构建请等待 Template ID；ID 返回前中断，重跑前需先核对云端模板，避免重复创建。"
         fi
         if [[ "$kind" == "analysis" ]]; then
+          note "Analysis 镜像需要支持 linux/amd64 的 Docker builder。"
           helper docker-login
-          run_cli templates "$kind" --use-docker-login
+          helper build-analysis "$CLI"
         else
           run_cli templates "$kind"
         fi
